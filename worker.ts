@@ -46,6 +46,7 @@ const R2_SETTINGS_KEY = '_db/settings.json';
 const R2_CATEGORIES_KEY = '_db/categories.json';
 const R2_CONFIG_KEY = '_db/config.json';
 const R2_STEADFAST_KEY = '_db/steadfast_config.json';
+const R2_PATHAO_KEY = '_db/pathao_config.json';
 
 export interface WorkerSteadfastConfig {
   apiKey: string;
@@ -57,7 +58,261 @@ export interface WorkerSteadfastConfig {
   isLiveMode?: boolean;
 }
 
+export interface WorkerPathaoConfig {
+  clientId: string;
+  clientSecret: string;
+  username: string;
+  password: string;
+  storeId: string;
+  storeName: string;
+  baseUrl: string;
+  deliveryType: number;
+  itemType: number;
+  itemWeight: string;
+  isLiveMode: boolean;
+  connectionVerified?: boolean;
+  stores?: any[];
+}
+
 let cachedSteadfast: WorkerSteadfastConfig | null = null;
+let cachedPathao: WorkerPathaoConfig | null = null;
+let workerPathaoTokenCache: { accessToken: string; expiresAt: number; cacheKey: string } | null = null;
+
+function resolveSafeWorkerPathaoBaseUrl(candidateUrl?: string, fallbackUrl?: string): string {
+  const allowedHosts = new Set(['api-hermes.pathao.com', 'courier-api-sandbox.pathao.com']);
+  const fallback = 'https://api-hermes.pathao.com';
+  const raw = (candidateUrl || fallbackUrl || fallback).trim();
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' && allowedHosts.has(parsed.hostname.toLowerCase())) {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+  } catch {}
+  return fallback;
+}
+
+async function getStoredPathaoConfig(env: Env): Promise<WorkerPathaoConfig> {
+  if (cachedPathao) return cachedPathao;
+
+  if (env.MY_BUCKET) {
+    try {
+      const obj = await env.MY_BUCKET.get(R2_PATHAO_KEY);
+      if (obj) {
+        const text = await new Response(obj.body).text();
+        const data = JSON.parse(text);
+        if (data && typeof data === 'object') {
+          cachedPathao = {
+            clientId: data.clientId || '',
+            clientSecret: data.clientSecret || '',
+            username: data.username || '',
+            password: data.password || '',
+            storeId: data.storeId || '',
+            storeName: data.storeName || '',
+            baseUrl: resolveSafeWorkerPathaoBaseUrl(data.baseUrl),
+            deliveryType: Number(data.deliveryType) || 48,
+            itemType: Number(data.itemType) || 2,
+            itemWeight: String(data.itemWeight || '0.5'),
+            isLiveMode: data.isLiveMode !== undefined ? !!data.isLiveMode : true,
+            connectionVerified: Boolean(data.connectionVerified),
+            stores: Array.isArray(data.stores) ? data.stores : []
+          };
+          return cachedPathao;
+        }
+      }
+    } catch (e) {
+      console.error('Error loading pathao config from R2:', e);
+    }
+  }
+
+  cachedPathao = {
+    clientId: '',
+    clientSecret: '',
+    username: '',
+    password: '',
+    storeId: '',
+    storeName: '',
+    baseUrl: 'https://api-hermes.pathao.com',
+    deliveryType: 48,
+    itemType: 2,
+    itemWeight: '0.5',
+    isLiveMode: true,
+    connectionVerified: false,
+    stores: []
+  };
+  return cachedPathao;
+}
+
+async function saveStoredPathaoConfig(env: Env, config: WorkerPathaoConfig): Promise<void> {
+  cachedPathao = config;
+  if (env.MY_BUCKET) {
+    try {
+      await env.MY_BUCKET.put(R2_PATHAO_KEY, JSON.stringify(config), {
+        httpMetadata: { contentType: 'application/json' }
+      });
+    } catch (e) {
+      console.error('Error persisting pathao config to R2:', e);
+    }
+  }
+}
+
+function sanitizeWorkerPathaoResponse(cfg: WorkerPathaoConfig) {
+  return {
+    clientId: cfg.clientId,
+    username: cfg.username,
+    storeId: cfg.storeId,
+    storeName: cfg.storeName,
+    baseUrl: resolveSafeWorkerPathaoBaseUrl(cfg.baseUrl),
+    deliveryType: cfg.deliveryType,
+    itemType: cfg.itemType,
+    itemWeight: cfg.itemWeight,
+    isLiveMode: cfg.isLiveMode,
+    connectionVerified: Boolean(cfg.connectionVerified),
+    hasClientId: !!(cfg.clientId && cfg.clientId.trim()),
+    hasClientSecret: !!(cfg.clientSecret && cfg.clientSecret.trim()),
+    hasPassword: !!(cfg.password && cfg.password.trim()),
+    stores: Array.isArray(cfg.stores) ? cfg.stores : []
+  };
+}
+
+async function issueWorkerPathaoToken(
+  env: Env,
+  override?: Partial<WorkerPathaoConfig>,
+  skipCache = false
+): Promise<{ ok: boolean; accessToken?: string; baseUrl: string; error?: string }> {
+  const cfg = await getStoredPathaoConfig(env);
+  const clientId = (override?.clientId !== undefined && String(override.clientId).trim() !== ''
+    ? String(override.clientId).trim()
+    : cfg.clientId || ''
+  ).trim();
+  const clientSecret =
+    (override?.clientSecret && String(override.clientSecret).trim()) || cfg.clientSecret || '';
+  const username = (override?.username !== undefined && String(override.username).trim() !== ''
+    ? String(override.username).trim()
+    : cfg.username || ''
+  ).trim();
+  const password =
+    override?.password !== undefined && String(override.password) !== ''
+      ? String(override.password)
+      : cfg.password || '';
+  const baseUrl = resolveSafeWorkerPathaoBaseUrl(override?.baseUrl, cfg.baseUrl);
+
+  if (!clientId || !clientSecret) {
+    return {
+      ok: false,
+      baseUrl,
+      error: 'Pathao Client ID এবং Client Secret প্রদান করুন।'
+    };
+  }
+
+  if (clientId.length >= 24 && clientSecret.length > 0 && clientSecret.length <= 16) {
+    return {
+      ok: false,
+      baseUrl,
+      error:
+        'Client ID ও Client Secret উল্টো বক্সে বসে গেছে! ছোট কোডটি "Pathao Client ID" বক্সে এবং লম্বা কোডটি "Pathao Client Secret" বক্সে দিন।'
+    };
+  }
+
+  const cacheKey = `${baseUrl}|${clientId}|${username}`;
+  if (
+    !skipCache &&
+    !override?.clientSecret &&
+    !override?.password &&
+    workerPathaoTokenCache &&
+    workerPathaoTokenCache.cacheKey === cacheKey &&
+    Date.now() < workerPathaoTokenCache.expiresAt - 60_000
+  ) {
+    return { ok: true, accessToken: workerPathaoTokenCache.accessToken, baseUrl };
+  }
+
+  const payload =
+    username && password
+      ? {
+          client_id: clientId,
+          client_secret: clientSecret,
+          username,
+          password,
+          grant_type: 'password'
+        }
+      : {
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'client_credentials'
+        };
+
+  try {
+    const res = await fetch(`${baseUrl}/aladdin/api/v1/issue-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const rawText = await res.text();
+    let data: any = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {}
+
+    if (res.ok && data && data.access_token) {
+      const expiresInSec = Number(data.expires_in) || 3600;
+      workerPathaoTokenCache = {
+        accessToken: String(data.access_token),
+        expiresAt: Date.now() + expiresInSec * 1000,
+        cacheKey
+      };
+      return { ok: true, accessToken: String(data.access_token), baseUrl };
+    }
+
+    const rawApiMsg = String((data && (data.message || data.error_description || data.error)) || '').trim();
+    const errorCode = String((data && data.error) || '').trim().toLowerCase();
+    let friendlyErr = rawApiMsg;
+    if (errorCode === 'invalid_client' || /client authentication failed|invalid_client/i.test(rawApiMsg)) {
+      friendlyErr = `${rawApiMsg || 'Client authentication failed'} — আপনার Client ID অথবা Client Secret ভুল (অথবা এই কী Sandbox/Live মোডের সাথে মিলছে না)।`;
+    } else if (
+      errorCode === 'invalid_grant' ||
+      /credentials were incorrect|invalid_credentials|unauthorized/i.test(rawApiMsg)
+    ) {
+      friendlyErr = `${rawApiMsg} — Client ID ও Secret ঠিক থাকলেও merchant.pathao.com-এর লগইন Email বা Password মেলেনি (স্টোরের অ্যাডমিন পাসওয়ার্ড নয়, আপনার আসল Pathao Merchant প্যানেলের পাসওয়ার্ড দিন; অথবা Sandbox কী হলে উপরে "Sandbox Test" সিলেক্ট করুন)।`;
+    } else if (!friendlyErr) {
+      friendlyErr =
+        !username || !password
+          ? 'Pathao টোকেন পাওয়া যায়নি। Pathao Merchant Panel-এর Email (Username) এবং Password সহ চেষ্টা করুন।'
+          : `Pathao Authentication Failed (HTTP ${res.status})`;
+    }
+    return { ok: false, baseUrl, error: friendlyErr };
+  } catch (err: any) {
+    return {
+      ok: false,
+      baseUrl,
+      error: err?.message || 'Could not reach Pathao API server'
+    };
+  }
+}
+
+async function fetchWorkerPathaoStores(accessToken: string, baseUrl: string) {
+  const res = await fetch(`${baseUrl}/aladdin/api/v1/stores`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    }
+  });
+  const raw = await res.text();
+  let data: any = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch {}
+  const storesList = Array.isArray(data?.data?.data)
+    ? data.data.data
+    : Array.isArray(data?.data)
+    ? data.data
+    : [];
+  return { ok: res.ok, status: res.status, stores: storesList, data };
+}
 
 async function getStoredSteadfastConfig(env: Env): Promise<WorkerSteadfastConfig> {
   if (cachedSteadfast) return cachedSteadfast;
@@ -758,6 +1013,7 @@ export default {
         cachedSettings = null;
         cachedOrders = null;
         cachedSteadfast = null;
+        cachedPathao = null;
 
         const currentProducts = await getStoredProducts(env);
         const currentCategories = await getStoredCategories(env);
@@ -2378,6 +2634,438 @@ export default {
           order: updatedOrder,
           restoredDetails,
           updatedProducts: products
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      // 16g. Pathao Courier Settings (GET & POST)
+      if (pathname === '/api/courier/pathao/settings') {
+        if (request.method === 'GET') {
+          const cfg = await getStoredPathaoConfig(env);
+          return new Response(JSON.stringify({
+            success: true,
+            settings: sanitizeWorkerPathaoResponse(cfg)
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (request.method === 'POST') {
+          const body: any = await request.json().catch(() => ({}));
+          const current = await getStoredPathaoConfig(env);
+
+          if (body.reset === true) {
+            const resetCfg: WorkerPathaoConfig = {
+              clientId: '',
+              clientSecret: '',
+              username: '',
+              password: '',
+              storeId: '',
+              storeName: '',
+              baseUrl: 'https://api-hermes.pathao.com',
+              deliveryType: 48,
+              itemType: 2,
+              itemWeight: '0.5',
+              isLiveMode: true,
+              connectionVerified: false,
+              stores: []
+            };
+            workerPathaoTokenCache = null;
+            await saveStoredPathaoConfig(env, resetCfg);
+            return new Response(JSON.stringify({
+              success: true,
+              message: 'Pathao ফর্ম রিসেট করা হয়েছে। এখন নতুন সঠিক তথ্য বসিয়ে সেভ করুন।',
+              settings: sanitizeWorkerPathaoResponse(resetCfg)
+            }), {
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+
+          const nextClientId = body.clientId !== undefined ? String(body.clientId).trim() : current.clientId;
+          const nextSecret =
+            body.clientSecret !== undefined && String(body.clientSecret).trim() !== ''
+              ? String(body.clientSecret).trim()
+              : current.clientSecret;
+          const nextUsername = body.username !== undefined ? String(body.username).trim() : current.username;
+          const nextPassword =
+            body.password !== undefined && String(body.password) !== ''
+              ? String(body.password)
+              : current.password;
+          const nextBaseUrl = resolveSafeWorkerPathaoBaseUrl(
+            body.baseUrl !== undefined ? String(body.baseUrl) : current.baseUrl,
+            current.baseUrl
+          );
+
+          const authChanged =
+            nextClientId !== current.clientId ||
+            nextSecret !== current.clientSecret ||
+            nextUsername !== current.username ||
+            nextPassword !== current.password ||
+            nextBaseUrl !== current.baseUrl;
+
+          const updated: WorkerPathaoConfig = {
+            clientId: nextClientId,
+            clientSecret: nextSecret,
+            username: nextUsername,
+            password: nextPassword,
+            storeId: body.storeId !== undefined ? String(body.storeId).trim() : current.storeId,
+            storeName: body.storeName !== undefined ? String(body.storeName).trim() : current.storeName,
+            baseUrl: nextBaseUrl,
+            deliveryType: body.deliveryType !== undefined ? Number(body.deliveryType) || 48 : current.deliveryType,
+            itemType: body.itemType !== undefined ? Number(body.itemType) || 2 : current.itemType,
+            itemWeight: body.itemWeight !== undefined ? String(body.itemWeight).trim() || '0.5' : current.itemWeight,
+            isLiveMode: body.isLiveMode !== undefined ? Boolean(body.isLiveMode) : current.isLiveMode,
+            connectionVerified: authChanged ? false : Boolean(current.connectionVerified),
+            stores: current.stores || []
+          };
+
+          workerPathaoTokenCache = null;
+          await saveStoredPathaoConfig(env, updated);
+
+          return new Response(JSON.stringify({
+            success: true,
+            message: 'Pathao Courier তথ্য সার্ভারে পার্মানেন্টভাবে সেভ হয়েছে।',
+            settings: sanitizeWorkerPathaoResponse(updated)
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      // 16h. Pathao Test Connection & Fetch Stores
+      if (pathname === '/api/courier/pathao/test-connection' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const cfg = await getStoredPathaoConfig(env);
+        const tokenRes = await issueWorkerPathaoToken(env, body, true);
+
+        if (!tokenRes.ok || !tokenRes.accessToken) {
+          cfg.connectionVerified = false;
+          await saveStoredPathaoConfig(env, cfg);
+          return new Response(JSON.stringify({
+            success: false,
+            message: tokenRes.error || 'Pathao authentication failed.'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const storeRes = await fetchWorkerPathaoStores(tokenRes.accessToken, tokenRes.baseUrl);
+        if (storeRes.ok) {
+          const defaultStore =
+            storeRes.stores.find((s: any) => s.is_default_store) || storeRes.stores[0];
+          cfg.connectionVerified = true;
+          cfg.stores = storeRes.stores;
+          if (!cfg.storeId && defaultStore?.store_id) {
+            cfg.storeId = String(defaultStore.store_id);
+            cfg.storeName = defaultStore.store_name || '';
+          }
+          await saveStoredPathaoConfig(env, cfg);
+
+          return new Response(JSON.stringify({
+            success: true,
+            stores: storeRes.stores,
+            selectedStoreId: cfg.storeId || (defaultStore?.store_id ? String(defaultStore.store_id) : ''),
+            selectedStoreName: cfg.storeName || defaultStore?.store_name || '',
+            message:
+              storeRes.stores.length > 0
+                ? `Pathao API সফলভাবে কানেক্টেড ও ভেরিফাইড! ${storeRes.stores.length}টি স্টোর পাওয়া গেছে।`
+                : 'Pathao API সফলভাবে কানেক্টেড, তবে কোনো Active Store পাওয়া যায়নি।'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        cfg.connectionVerified = false;
+        await saveStoredPathaoConfig(env, cfg);
+        return new Response(JSON.stringify({
+          success: false,
+          message: storeRes.data?.message || `Pathao Stores fetch failed (HTTP ${storeRes.status})`
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      // 16i. Pathao Dispatch Orders
+      if (pathname === '/api/courier/pathao/dispatch' && request.method === 'POST') {
+        const { orders: incomingOrders, orderIds, storeId: storeIdOverride } = (await request.json().catch(() => ({}))) as any;
+        const cfg = await getStoredPathaoConfig(env);
+
+        if (!cfg.clientId || !cfg.clientSecret) {
+          return new Response(JSON.stringify({
+            success: false,
+            requiresCredentials: true,
+            message: 'Pathao Client ID ও Client Secret কনফিগার করা নেই। Pathao API সেকশনে সেভ করুন।'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const allOrders = await getStoredOrders(env);
+        if (Array.isArray(incomingOrders) && incomingOrders.length > 0) {
+          for (const ord of incomingOrders) {
+            const idx = allOrders.findIndex((o) => o.id === ord.id);
+            if (idx >= 0) allOrders[idx] = { ...allOrders[idx], ...ord };
+            else allOrders.unshift(ord);
+          }
+          await saveStoredOrders(env, allOrders);
+        }
+
+        let targetOrders: Order[] = [];
+        if (Array.isArray(incomingOrders) && incomingOrders.length > 0) {
+          targetOrders = incomingOrders;
+        } else {
+          const targetIds = Array.isArray(orderIds) && orderIds.length > 0 ? orderIds : allOrders.map((o) => o.id);
+          targetOrders = allOrders.filter((o) => targetIds.includes(o.id));
+        }
+
+        if (targetOrders.length === 0) {
+          return new Response(JSON.stringify({ success: false, message: 'No matching orders found to dispatch to Pathao.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const tokenRes = await issueWorkerPathaoToken(env);
+        if (!tokenRes.ok || !tokenRes.accessToken) {
+          return new Response(JSON.stringify({
+            success: false,
+            requiresCredentials: true,
+            message: tokenRes.error || 'Pathao API authentication failed.'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        let effectiveStoreId = Number(storeIdOverride || cfg.storeId || 0);
+        if (!effectiveStoreId) {
+          try {
+            const storeRes = await fetchWorkerPathaoStores(tokenRes.accessToken, tokenRes.baseUrl);
+            if (storeRes.ok && storeRes.stores.length > 0) {
+              const defaultStore = storeRes.stores.find((s: any) => s.is_default_store) || storeRes.stores[0];
+              effectiveStoreId = Number(defaultStore?.store_id || 0);
+              if (effectiveStoreId) {
+                cfg.storeId = String(effectiveStoreId);
+                cfg.storeName = defaultStore?.store_name || '';
+                cfg.stores = storeRes.stores;
+                await saveStoredPathaoConfig(env, cfg);
+              }
+            }
+          } catch {}
+        }
+
+        if (!effectiveStoreId) {
+          return new Response(JSON.stringify({
+            success: false,
+            requiresCredentials: true,
+            message: 'Pathao Pickup Store ID পাওয়া যায়নি। Pathao API সেকশনে "Test Connection & Fetch Stores" চাপুন।'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const results: Array<{
+          orderId: string;
+          success: boolean;
+          consignment?: any;
+          trackingCode?: string;
+          consignmentId?: string;
+          error?: string;
+        }> = [];
+        const updatedOrdersList: Order[] = [];
+
+        for (const order of targetOrders) {
+          const codAmt = Math.max(0, Math.round(Number(order.codAmount !== undefined ? order.codAmount : order.totalAmount) || 0));
+          let cleanPhone = (order.phoneNumber || '').replace(/[^0-9]/g, '');
+          if (cleanPhone.startsWith('880')) cleanPhone = cleanPhone.substring(2);
+          if (!cleanPhone.startsWith('0') && cleanPhone.length === 10) cleanPhone = '0' + cleanPhone;
+
+          if (!cleanPhone || cleanPhone.length !== 11 || !cleanPhone.startsWith('01')) {
+            results.push({
+              orderId: order.id,
+              success: false,
+              error: `ভুল ফোন নম্বর (${order.phoneNumber || 'খালি'})। পাঠাও এন্ট্রির জন্য ১১ ডিজিটের মোবাইল নম্বর প্রয়োজন।`
+            });
+            continue;
+          }
+
+          let cleanAddress = (order.shippingAddress || '').trim();
+          if (cleanAddress.length < 10) {
+            cleanAddress = `${cleanAddress || 'Customer Delivery Address'}, Bangladesh`;
+          }
+
+          const itemQty = Math.max(1, (order.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 1), 0));
+          const itemDesc = (order.items || [])
+            .map((it) => `${it.product?.title || 'Jersey'} (${it.selectedSize || 'L'})`)
+            .join(', ')
+            .slice(0, 220);
+
+          const specialInstruction = order.isExchange
+            ? `[EXCHANGE PARCEL] ${order.orderNote || 'Collect return jersey'}`
+            : order.hasGiftBox
+            ? `[GIFT BOX] ${order.orderNote || ''}`.trim()
+            : order.orderNote || 'Handle with care';
+
+          const invoiceNum = order.invoiceNumber || order.id || `SJ-${Date.now()}`;
+          const payload = {
+            store_id: effectiveStoreId,
+            merchant_order_id: invoiceNum,
+            recipient_name: (order.customerName || 'Customer').trim(),
+            recipient_phone: cleanPhone,
+            recipient_address: cleanAddress,
+            delivery_type: Number(cfg.deliveryType) || 48,
+            item_type: Number(cfg.itemType) || 2,
+            special_instruction: specialInstruction,
+            item_quantity: itemQty,
+            item_weight: String(cfg.itemWeight || '0.5'),
+            item_description: itemDesc || 'Football Jersey Parcel',
+            amount_to_collect: codAmt
+          };
+
+          try {
+            const pathaoRes = await fetch(`${tokenRes.baseUrl}/aladdin/api/v1/orders`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${tokenRes.accessToken}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+              },
+              body: JSON.stringify(payload)
+            });
+
+            const rawText = await pathaoRes.text();
+            let data: any = null;
+            try {
+              data = rawText ? JSON.parse(rawText) : null;
+            } catch {}
+
+            const consignment = data?.data || data || {};
+            const consignmentId = String(consignment.consignment_id || '').trim();
+
+            if (pathaoRes.ok && consignmentId) {
+              order.consignmentId = consignmentId;
+              order.trackingCode = consignmentId;
+              order.invoiceNumber = invoiceNum;
+              order.courierName = 'Pathao Courier';
+              order.courierProvider = 'pathao';
+              order.pathaoStoreId = effectiveStoreId;
+              order.courierStatus = 'sent_to_courier';
+              order.courierProcessedAt = new Date().toISOString();
+              order.status = 'processing';
+
+              const sIdx = allOrders.findIndex((o) => o.id === order.id);
+              if (sIdx >= 0) allOrders[sIdx] = { ...allOrders[sIdx], ...order };
+              else allOrders.unshift({ ...order });
+
+              results.push({
+                orderId: order.id,
+                success: true,
+                consignment,
+                consignmentId,
+                trackingCode: consignmentId
+              });
+              updatedOrdersList.push({ ...order });
+            } else {
+              let errMsg = `Pathao API error (HTTP ${pathaoRes.status})`;
+              if (data) {
+                if (typeof data.message === 'string' && data.message.trim()) errMsg = data.message;
+                if (data.errors && typeof data.errors === 'object') {
+                  const details = Object.entries(data.errors)
+                    .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
+                    .join(' | ');
+                  if (details) errMsg = `${errMsg} — ${details}`;
+                }
+              }
+              results.push({ orderId: order.id, success: false, error: errMsg });
+            }
+          } catch (err: any) {
+            results.push({ orderId: order.id, success: false, error: err?.message || 'Pathao API request error' });
+          }
+        }
+
+        await saveStoredOrders(env, allOrders);
+        const successfulCount = results.filter((r) => r.success).length;
+
+        return new Response(JSON.stringify({
+          success: successfulCount > 0,
+          totalRequested: targetOrders.length,
+          successfulCount,
+          failedCount: targetOrders.length - successfulCount,
+          results,
+          updatedOrders: updatedOrdersList,
+          message:
+            successfulCount > 0
+              ? `Pathao Entry: ${successfulCount} of ${targetOrders.length} orders dispatched successfully!`
+              : `Pathao Entry Failed: ${results[0]?.error || 'Check Pathao credentials or recipient address.'}`
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      // 16j. Sync Pathao Order Statuses
+      if (pathname === '/api/courier/pathao/sync-all-status' && request.method === 'POST') {
+        const allOrders = await getStoredOrders(env);
+        const pathaoOrders = allOrders.filter(
+          (o) =>
+            (o.courierProvider === 'pathao' || (o.courierName || '').toLowerCase().includes('pathao')) &&
+            !!(o.consignmentId || o.trackingCode)
+        );
+        if (pathaoOrders.length === 0) {
+          return new Response(JSON.stringify({ success: true, totalChecked: 0, updatedCount: 0, message: 'No Pathao orders to sync.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const tokenRes = await issueWorkerPathaoToken(env);
+        if (!tokenRes.ok || !tokenRes.accessToken) {
+          return new Response(JSON.stringify({ success: false, message: tokenRes.error || 'Pathao authentication failed.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        let updatedCount = 0;
+        for (const order of pathaoOrders) {
+          const cid = (order.consignmentId || order.trackingCode || '').replace(/^#/, '').trim();
+          if (!cid) continue;
+          try {
+            const infoRes = await fetch(`${tokenRes.baseUrl}/aladdin/api/v1/orders/${encodeURIComponent(cid)}/info`, {
+              headers: {
+                Authorization: `Bearer ${tokenRes.accessToken}`,
+                Accept: 'application/json'
+              }
+            });
+            if (!infoRes.ok) continue;
+            const infoData: any = await infoRes.json();
+            const rawStatus = String(infoData?.data?.order_status || '').toLowerCase();
+            if (!rawStatus) continue;
+
+            let nextCourierStatus = order.courierStatus || 'sent_to_courier';
+            let nextOrderStatus = order.status;
+            if (rawStatus.includes('delivered')) {
+              nextCourierStatus = 'delivered';
+              nextOrderStatus = 'delivered';
+            } else if (rawStatus.includes('transit') || rawStatus.includes('picked')) {
+              nextCourierStatus = 'in_transit';
+              if (nextOrderStatus !== 'delivered') nextOrderStatus = 'shipped';
+            } else if (rawStatus.includes('return') || rawStatus.includes('cancel')) {
+              nextCourierStatus = 'cancelled';
+            }
+
+            if (nextCourierStatus !== order.courierStatus || nextOrderStatus !== order.status) {
+              order.courierStatus = nextCourierStatus;
+              order.status = nextOrderStatus;
+              order.courierProcessedAt = new Date().toISOString();
+              updatedCount++;
+            }
+          } catch {}
+        }
+
+        if (updatedCount > 0) await saveStoredOrders(env, allOrders);
+        return new Response(JSON.stringify({
+          success: true,
+          totalChecked: pathaoOrders.length,
+          updatedCount,
+          orders: allOrders,
+          message: `Pathao Sync: Checked ${pathaoOrders.length} parcels. ${updatedCount} updated!`
         }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
